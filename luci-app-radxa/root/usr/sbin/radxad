@@ -1,0 +1,623 @@
+#!/usr/bin/ucode
+// Board monitor and fan/CPU/LED control. Publishes the ubus object "radxa".
+'use strict';
+
+import { readfile, writefile, rename, unlink, mkdir, popen } from 'fs';
+import { cursor } from 'uci';
+import * as ubus from 'ubus';
+import * as uloop from 'uloop';
+import { openlog, syslog, LOG_DAEMON, LOG_ERR, LOG_WARNING, LOG_NOTICE } from 'log';
+
+import * as alarm from 'radxa.alarm';
+import * as boards from 'radxa.boards';
+import * as collect from 'radxa.collect';
+import * as config from 'radxa.config';
+import * as fanlib from 'radxa.fan';
+import * as history from 'radxa.history';
+import * as parse from 'radxa.parse';
+
+const RUN = '/var/run/radxa';
+const TRIPS_FILE = `${RUN}/trips`;
+const HISTORY_FILE = `${RUN}/history.json`;
+const CPU_FILE = `${RUN}/cpu`;
+const LEDS_FILE = `${RUN}/leds`;
+
+// The kernel governor may step the fan down once after we change its level, so the
+// level is written every second while the daemon drives the fan.
+const FAN_PERIOD = 1;
+const FAN_IDLE_PERIOD = 5;
+const HISTORY_SAVE_PERIOD = 600;
+const SMART_PERIOD = 600;
+const DF_PERIOD = 60;
+const HISTORY_VIEW_POINTS = 720;
+
+const PRIO = { err: LOG_ERR, warning: LOG_WARNING, notice: LOG_NOTICE };
+
+function logmsg(prio, msg) {
+	syslog(PRIO[prio], '%s', msg);
+}
+
+function log_events(events) {
+	for (let ev in events)
+		logmsg(ev.prio, ev.msg);
+}
+
+// Seconds on the monotonic clock.
+function now() {
+	let c = clock(true);
+
+	return c[0] + c[1] / 1000000000.0;
+}
+
+function save_json(path, data) {
+	if (writefile(path + '.tmp', sprintf('%J', data)) == null)
+		return false;
+
+	return rename(path + '.tmp', path) == true;
+}
+
+function load_json(path) {
+	try {
+		return json(readfile(path));
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function put(path, value) {
+	return writefile(path, `${value}`) != null;
+}
+
+const board = collect.board();
+const layout = boards.get(board.name);
+const zones = collect.zones();
+const fan = collect.find_fan(zones);
+
+// Fan ----------------------------------------------------------------------
+
+let fan_cfg = { mode: 'auto' };
+let fan_state = null;
+let fan_trips = null;	// saved trips while the daemon drives the fan
+let fan_error = null;
+
+function fan_level() {
+	return parse.num(collect.read(`${fan.dir}/cur_state`));
+}
+
+// Puts the kernel's trip temperatures back and the fan at a level that suits them.
+// Only ever writes to active trips.
+function fan_release() {
+	let saved = load_json(TRIPS_FILE), ok = true;
+
+	fan_trips = null;
+	if (!saved)
+		return;
+
+	for (let zone in zones) {
+		if (zone.type != saved.zone)
+			continue;
+
+		for (let trip in saved.trips) {
+			let prefix = `${zone.dir}/trip_point_${trip.index}`;
+			if (collect.read(`${prefix}_type`) != 'active' || !put(`${prefix}_temp`, trip.temp))
+				ok = false;
+		}
+	}
+
+	if (ok)
+		unlink(TRIPS_FILE);
+	else
+		logmsg('err', 'Cannot restore the kernel fan trip temperatures');
+
+	put(`${fan.dir}/cur_state`, fan_state?.handover
+		? fan.max_level
+		: fanlib.release_level(saved.trips, collect.zone_temp(fan.zone), fan_level(), fan.max_level));
+}
+
+function fan_take() {
+	let trips = fanlib.raised_trips(collect.trips(fan.zone));
+
+	if (!save_json(TRIPS_FILE, {
+		zone: fan.zone.type,
+		trips: map(trips, (t) => ({ index: t.index, temp: t.temp }))
+	}))
+		return false;
+
+	for (let trip in reverse(trips))
+		if (!put(`${fan.zone.dir}/trip_point_${trip.index}_temp`, trip.raised)) {
+			fan_release();
+			return false;
+		}
+
+	fan_trips = trips;
+
+	return true;
+}
+
+function fan_tick() {
+	if (!fan || (fan_cfg.mode == 'auto' && !fan_trips))
+		return;
+
+	let state = fanlib.control(fan_cfg, collect.zone_temp(fan.zone), fan_state);
+
+	if (state.handover && !fan_state?.handover)
+		logmsg('warning', 'Fan returned to the kernel: temperature reached 80 °C in manual mode');
+	else if (fan_state?.handover && state.owner == 'daemon')
+		logmsg('notice', 'Fan back in manual mode');
+
+	fan_state = state;
+
+	if (state.owner == 'kernel') {
+		if (fan_trips)
+			fan_release();
+		return;
+	}
+
+	if (!fan_trips && !fan_take()) {
+		fan_error = 'cannot change the kernel fan trips, using auto';
+		logmsg('err', `Fan: ${fan_error}`);
+		fan_cfg = { mode: 'auto' };
+		return;
+	}
+
+	put(`${fan.dir}/cur_state`, state.level);
+}
+
+function fan_configure(raw) {
+	let cfg = fanlib.parse_config(raw, fan?.max_level);
+
+	if (cfg.mode != 'auto') {
+		if (!fan)
+			cfg = { mode: 'auto', error: 'no PWM fan found' };
+		// Without an active trip the kernel could not take the fan back.
+		else if (!fan.zone || !length(fanlib.raised_trips(collect.trips(fan.zone))))
+			cfg = { mode: 'auto', error: 'the kernel has no fan trip on this board' };
+	}
+
+	if (cfg.error)
+		logmsg('err', `Fan: ${cfg.error}, using auto`);
+
+	fan_error = cfg.error;
+	fan_cfg = cfg;
+	fan_state = null;
+	fan_tick();
+}
+
+function fan_status() {
+	if (!fan)
+		return null;
+
+	let pwm = parse.num(collect.read(fan.pwm ?? ''));
+
+	return {
+		level: fan_level(),
+		max_level: fan.max_level,
+		pwm_percent: pwm == null ? null : int(pwm * 100 / 255.0 + 0.5),
+		mode: fan_cfg.mode,
+		owner: fan_trips ? 'daemon' : 'kernel',
+		handover: fan_state?.handover == true,
+		error: fan_error
+	};
+}
+
+// CPU and LEDs -------------------------------------------------------------
+
+let cpu_original = load_json(CPU_FILE) ?? {};
+let leds_original = load_json(LEDS_FILE) ?? {};
+let config_errors = [];
+
+function apply_cpu(raw) {
+	let policies = collect.policies(), current = {};
+
+	for (let p in policies)
+		current[p.name] = { governor: p.governor, max_freq: p.max };
+
+	let plan = config.changes(config.cpu(raw, policies, config_errors), cpu_original, current);
+
+	cpu_original = plan.original;
+	save_json(CPU_FILE, cpu_original);
+
+	for (let w in plan.writes) {
+		let dir = filter(policies, (p) => p.name == w[0])[0].dir;
+
+		if (w[1].governor != null && !put(`${dir}/scaling_governor`, w[1].governor))
+			push(config_errors, `${w[0]}: the kernel refused governor ${w[1].governor}`);
+		if (w[1].max_freq != null && !put(`${dir}/scaling_max_freq`, w[1].max_freq))
+			push(config_errors, `${w[0]}: the kernel refused frequency ${w[1].max_freq}`);
+	}
+}
+
+// LEDs that System → LED Configuration already controls.
+function system_leds(uci) {
+	let res = [];
+
+	uci.foreach('system', 'led', (s) => {
+		push(res, s.sysfs);
+	});
+
+	return res;
+}
+
+function apply_leds(raw, managed) {
+	let known = collect.leds(), current = {};
+
+	for (let name, led in known)
+		if (!(name in managed))
+			current[name] = { trigger: led.trigger, brightness: led.brightness };
+
+	let plan = config.changes(config.leds(raw, known, managed, config_errors), leds_original, current, true);
+
+	leds_original = plan.original;
+	save_json(LEDS_FILE, leds_original);
+
+	for (let w in plan.writes) {
+		let name = w[0], dir = `/sys/class/leds/${name}`;
+		let trigger = w[1].trigger ?? current[name].trigger, ok = true;
+
+		if (w[1].trigger != null)
+			ok = put(`${dir}/trigger`, trigger);
+		// Writing a brightness would switch any other trigger off.
+		if (trigger == 'none' && w[1].brightness != null)
+			ok = put(`${dir}/brightness`, w[1].brightness) && ok;
+		if (!ok)
+			push(config_errors, `LED "${name}": the kernel refused the setting`);
+	}
+}
+
+// Sampling -----------------------------------------------------------------
+
+let settings;
+let alarms;
+let hist;
+let sample = null;	// latest readings
+let details = null;	// slow-changing data, read only when someone asks
+let df_usage = {}, df_task;
+let smart = {};
+
+// Runs a fixed command in a worker process and passes its output to `done`.
+function start_task(command, done) {
+	return uloop.task(function() {
+		let proc = popen(command, 'r');
+		if (!proc)
+			return null;
+
+		let out = proc.read('all');
+		proc.close();
+
+		return out;
+	}, done);
+}
+
+function take_sample() {
+	let t = now(), prev = sample;
+	let cpu = parse.cpu_times(readfile('/proc/stat'));
+	let disk = parse.diskstats(readfile('/proc/diskstats'));
+	let ports = collect.net_ports();
+	let zone_temps = map(zones, (z) => collect.zone_temp(z));
+	let sensors = collect.sensors(zones, layout.phy_label);
+
+	sample = {
+		t,
+		time: time(),
+		cpu, disk, ports, zone_temps, sensors,
+		cpu_percent: {},
+		disk_rate: {},
+		net_rate: {},
+		memory: parse.meminfo(readfile('/proc/meminfo'))
+	};
+
+	if (prev) {
+		let dt = t - prev.t;
+
+		for (let name, v in cpu)
+			sample.cpu_percent[name] = parse.cpu_percent(prev.cpu[name], v);
+		for (let name, v in disk)
+			sample.disk_rate[name] = {
+				read: parse.rate(prev.disk[name]?.read, v.read, dt),
+				write: parse.rate(prev.disk[name]?.write, v.write, dt)
+			};
+		for (let name, v in ports)
+			sample.net_rate[name] = {
+				rx: parse.rate(prev.ports[name]?.rx, v.rx, dt),
+				tx: parse.rate(prev.ports[name]?.tx, v.tx, dt)
+			};
+	}
+
+	// One alarm for the SoC: its zones always heat up together.
+	let readings = { cpu: { label: 'CPU', kind: 'cpu', value: max(...zone_temps) } };
+	for (let s in sensors)
+		if (s.drive && (s.sensor == 'Composite' || !readings[s.drive]))
+			readings[s.drive] = { label: s.drive, kind: 'nvme', value: s.temp };
+
+	let wired = {};
+	for (let name, p in ports)
+		if (p.kind == 'ethernet')
+			wired[name] = p;
+
+	log_events(alarms.temps(readings));
+	log_events(alarms.links(wired));
+	log_events(alarms.devices(collect.presence(layout)));
+}
+
+let history_prev = null;
+
+function history_tick() {
+	let values = {}, t = now();
+
+	for (let i, zone in zones)
+		if (zone.type == 'package-thermal' || (i == 0 && !length(filter(zones, (z) => z.type == 'package-thermal'))))
+			values['temp.cpu'] = sample.zone_temps[i];
+
+	for (let s in sample.sensors)
+		if (s.drive) {
+			if (s.sensor == 'Composite' || values[`temp.${s.drive}`] == null)
+				values[`temp.${s.drive}`] = s.temp;
+		}
+		else if (match(s.chip, /^r8169_/)) {
+			values['temp.ethernet'] = s.temp;
+		}
+
+	values.mem = sample.memory?.percent;
+	if (fan)
+		values.fan = fan_level();
+
+	// Averages over the whole minute, not the last sample.
+	if (history_prev) {
+		let dt = t - history_prev.t;
+
+		values.cpu = parse.cpu_percent(history_prev.cpu.cpu, sample.cpu.cpu);
+		for (let name, p in sample.ports) {
+			values[`rx.${name}`] = parse.rate(history_prev.ports[name]?.rx, p.rx, dt);
+			values[`tx.${name}`] = parse.rate(history_prev.ports[name]?.tx, p.tx, dt);
+		}
+	}
+	history_prev = { t, cpu: sample.cpu, ports: sample.ports };
+
+	hist.push(time(), values);
+}
+
+function save_history() {
+	if (!save_json(HISTORY_FILE, hist.dump()))
+		logmsg('err', `Cannot write ${HISTORY_FILE}`);
+}
+
+function df_tick() {
+	// A dead network mount can block df for a long time.
+	if (df_task && !df_task.finished())
+		return;
+
+	df_task = start_task('df -kP 2>/dev/null', function(out) {
+		df_usage = parse.df(out);
+
+		let usage = {};
+		for (let m in collect.mounts())
+			if (!m.readonly)
+				usage[m.mount] = df_usage[m.mount]?.percent;
+
+		log_events(alarms.disks(usage));
+	});
+}
+
+function smart_tick() {
+	for (let name in collect.nvme_names()) {
+		let drive = name;	// one variable per closure
+
+		// Kernel device names only, so there is nothing to quote.
+		start_task(`nvme smart-log -o json /dev/${drive} 2>/dev/null`, function(out) {
+			smart[drive] = parse.smart(out);
+			if (smart[drive])
+				log_events(alarms.nvme({ [drive]: { label: drive, ...smart[drive] } }));
+		});
+	}
+}
+
+// ubus ---------------------------------------------------------------------
+
+const client = ubus.connect();
+const server = ubus.connect();
+
+function read_details() {
+	let t = now();
+
+	if (details && t - details.t < settings.interval)
+		return details;
+
+	let uci = cursor(), managed = system_leds(uci), leds = [];
+
+	for (let name, led in collect.leds())
+		push(leds, { name, ...led, managed: name in managed });
+
+	let net = {};
+	for (let name in keys(collect.net_ports()))
+		net[name] = {
+			...collect.net_details(name),
+			...parse.link_modes(client.call('network.device', 'status', { name }))
+		};
+
+	details = {
+		t,
+		net,
+		leds,
+		policies: collect.policies(),
+		trips: map(zones, (z) => collect.trips(z)),
+		pcie: collect.pcie(layout),
+		usb: collect.usb(layout),
+		nvme: collect.nvme(layout),
+		disks: collect.disks(),
+		mounts: collect.mounts(),
+		power: collect.regulators(),
+		misc: collect.misc()
+	};
+
+	return details;
+}
+
+function status() {
+	let d = read_details(), cores = [];
+
+	for (let name, pct in sample.cpu_percent)
+		if (name != 'cpu')
+			push(cores, pct);
+
+	return {
+		time: sample.time,
+		interval: settings.interval,
+		board: { ...board, mapped: length(layout.usb) > 0 },
+		system: {
+			...collect.system(),
+			memory: sample.memory,
+			cpu_percent: sample.cpu_percent.cpu,
+			cores,
+			policies: map(d.policies, (p) => {
+				let q = { ...p };
+				delete q.dir;
+				return q;
+			})
+		},
+		temps: {
+			zones: map(zones, (z, i) => ({
+				type: z.type,
+				temp: sample.zone_temps[i],
+				trips: map(d.trips[i], (t) => ({ type: t.type, temp: parse.celsius(t.temp) }))
+			})),
+			sensors: sample.sensors
+		},
+		fan: fan_status(),
+		net: map(sort(keys(sample.ports)), (name) => ({
+			name,
+			...sample.ports[name],
+			...d.net[name],
+			rx_rate: sample.net_rate[name]?.rx,
+			tx_rate: sample.net_rate[name]?.tx
+		})),
+		pcie: d.pcie,
+		usb: d.usb,
+		storage: {
+			nvme: map(d.nvme, (n) => ({
+				...n,
+				temps: filter(sample.sensors, (s) => s.drive == n.name),
+				smart: smart[n.name],
+				rates: map(n.disks, (disk) => sample.disk_rate[disk])[0]
+			})),
+			disks: map(d.disks, (disk) => ({ ...disk, rates: sample.disk_rate[disk.name] })),
+			mounts: map(d.mounts, (m) => ({ ...m, ...df_usage[m.mount] }))
+		},
+		power: d.power,
+		leds: d.leds,
+		misc: d.misc,
+		limits: settings.alerts,
+		alarms: alarms.active(),
+		errors: [ ...config_errors, ...(fan_error ? [ `Fan: ${fan_error}` ] : []) ]
+	};
+}
+
+// Configuration ------------------------------------------------------------
+
+function apply() {
+	let uci = cursor(), raw = uci.get_all('radxa') ?? {};
+
+	config_errors = [];
+	settings = config.general(raw, config_errors);
+
+	if (alarms)
+		alarms.set_limits(settings.alerts);
+	else
+		alarms = alarm.create(settings.alerts);
+
+	if (hist)
+		hist.set_hours(settings.history_hours);
+	else
+		hist = history.create(settings.history_hours);
+
+	apply_cpu(raw);
+	apply_leds(raw, system_leds(uci));
+	fan_configure(raw.fan);
+	details = null;
+
+	for (let msg in config_errors)
+		logmsg('err', `Config: ${msg}`);
+}
+
+const methods = {
+	status: {
+		call: function(req) {
+			return status();
+		}
+	},
+
+	history: {
+		args: { hours: 0 },
+		call: function(req) {
+			let hours = req.args.hours;
+
+			return hist.view(time(), hours > 0 ? hours : settings.history_hours, HISTORY_VIEW_POINTS);
+		}
+	},
+
+	apply: {
+		call: function(req) {
+			apply();
+
+			return { errors: [ ...config_errors, ...(fan_error ? [ `Fan: ${fan_error}` ] : []) ] };
+		}
+	}
+};
+
+// Main ---------------------------------------------------------------------
+
+openlog('radxad', 0, LOG_DAEMON);
+mkdir(RUN, 0700);
+
+// The previous instance may have died while it was driving the fan.
+fan_release();
+
+if (ARGV[0] == '--restore')
+	exit(0);
+
+function every(seconds, fn) {
+	let timer;
+
+	timer = uloop.timer(seconds() * 1000, function() {
+		timer.set(seconds() * 1000);
+		fn();
+	});
+}
+
+uloop.init();
+
+apply();
+hist.load(load_json(HISTORY_FILE), time());
+take_sample();
+df_tick();
+smart_tick();
+
+every(() => settings.interval, take_sample);
+every(() => fan_cfg.mode == 'auto' ? FAN_IDLE_PERIOD : FAN_PERIOD, fan_tick);
+every(() => history.STEP, history_tick);
+every(() => HISTORY_SAVE_PERIOD, save_history);
+every(() => DF_PERIOD, df_tick);
+every(() => SMART_PERIOD, smart_tick);
+
+// uhttpd adds the session id to every call from the browser, and ubus rejects
+// arguments that are not declared.
+for (let name, m in methods)
+	m.args = { ...(m.args ?? {}), ubus_rpc_session: '' };
+
+// After a restart the previous instance may still hold the name.
+let object = null;
+for (let i = 0; server && !object && i < 10; i++)
+	if (!(object = server.publish('radxa', methods)))
+		sleep(500);
+
+if (!object) {
+	logmsg('err', `Cannot publish the ubus object: ${ubus.error()}`);
+	exit(1);
+}
+
+uloop.run();
+
+// SIGTERM ends the loop.
+if (fan_trips)
+	fan_release();
+save_history();

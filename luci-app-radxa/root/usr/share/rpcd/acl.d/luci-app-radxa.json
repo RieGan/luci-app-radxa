@@ -1,0 +1,17 @@
+{
+	"luci-app-radxa": {
+		"description": "Grant access to Radxa board monitoring and controls",
+		"read": {
+			"ubus": {
+				"radxa": [ "status", "history" ]
+			},
+			"uci": [ "radxa" ]
+		},
+		"write": {
+			"ubus": {
+				"radxa": [ "apply" ]
+			},
+			"uci": [ "radxa" ]
+		}
+	}
+}

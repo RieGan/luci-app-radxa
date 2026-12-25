@@ -1,0 +1,15 @@
+config radxa 'main'
+	option enabled '1'
+	option interval '5'
+	option history_hours '24'
+
+config alerts 'alerts'
+	option cpu_temp '80'
+	option nvme_temp '70'
+	option disk_used '90'
+	option link '1'
+
+config fan 'fan'
+	option mode 'auto'
+
+config cpu 'cpu'

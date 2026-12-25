@@ -1,0 +1,54 @@
+{
+	"admin/status/radxa": {
+		"title": "Radxa",
+		"order": 76,
+		"action": {
+			"type": "alias",
+			"path": "admin/status/radxa/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-radxa" ],
+			"uci": { "radxa": true }
+		}
+	},
+	"admin/status/radxa/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "radxa/overview"
+		}
+	},
+	"admin/status/radxa/ports": {
+		"title": "Ports",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "radxa/ports"
+		}
+	},
+	"admin/status/radxa/storage": {
+		"title": "Storage",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "radxa/storage"
+		}
+	},
+	"admin/status/radxa/history": {
+		"title": "History",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "radxa/history"
+		}
+	},
+	"admin/status/radxa/controls": {
+		"title": "Controls",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "radxa/controls"
+		}
+	}
+}

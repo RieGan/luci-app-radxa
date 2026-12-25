@@ -1,0 +1,7 @@
+Filesystem           1024-blocks    Used Available Capacity Mounted on
+/dev/root                16640     16640         0 100% /rom
+tmpfs                  3989772      3572   3986200   0% /tmp
+/dev/loop0           122091456   1288824 120802632   1% /overlay
+overlayfs:/overlay   122091456   1288824 120802632   1% /
+/dev/nvme0n1p1       491133848      2076 466110076   0% /mnt/storage
+/dev/nvme1n1p1       122485360      2424 116214880   0% /mnt/data

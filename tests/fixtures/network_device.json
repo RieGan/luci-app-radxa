@@ -1,0 +1,9 @@
+{
+	"up": true,
+	"carrier": true,
+	"link-advertising": [ "10baseT-H", "10baseT-F", "100baseT-H", "100baseT-F", "1000baseT-F", "2500baseT-F" ],
+	"link-partner-advertising": [ "10baseT-H", "10baseT-F", "100baseT-H", "100baseT-F" ],
+	"link-supported": [ "10baseT-H", "10baseT-F", "100baseT-H", "100baseT-F", "1000baseT-F", "2500baseT-F" ],
+	"speed": "100F",
+	"macaddr": "00:00:00:00:00:00"
+}
