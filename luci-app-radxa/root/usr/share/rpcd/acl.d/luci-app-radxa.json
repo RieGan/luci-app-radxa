@@ -8,8 +8,13 @@
 			"uci": [ "radxa" ]
 		},
 		"write": {
+			"file": {
+				"/sbin/poweroff": [ "exec" ]
+			},
 			"ubus": {
-				"radxa": [ "apply" ]
+				"file": [ "exec" ],
+				"radxa": [ "apply" ],
+				"system": [ "reboot" ]
 			},
 			"uci": [ "radxa" ]
 		}

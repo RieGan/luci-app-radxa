@@ -1,9 +1,16 @@
 'use strict';
 'require view';
 'require form';
+'require fs';
+'require poll';
+'require rpc';
+'require uci';
+'require ui';
 'require radxa.common as radxa';
 
 var DEFAULT_CURVE = [ '45:1', '55:2', '62:3', '68:4', '73:5', '78:6' ];
+
+var callReboot = rpc.declare({ object: 'system', method: 'reboot', reject: true });
 
 // The daemon checks again; this only gives the message before saving.
 function curveError(list) {
@@ -26,6 +33,103 @@ function curveError(list) {
 
 function integer(min, max) {
 	return 'and(uinteger,range(%d,%d))'.format(min, max);
+}
+
+function ping() {
+	return ui.pingDevice(window.location.protocol.replace(':', ''));
+}
+
+// The answer can get lost when the network goes down: that is only an error while the board still answers.
+function unlessGone(call) {
+	return call.catch(function(e) {
+		return ping().then(function() { throw e; }, function() {});
+	});
+}
+
+function restart() {
+	ui.showModal(_('Restarting…'), [
+		E('p', { 'class': 'spinning' }, _('The page comes back when the board has started.'))
+	]);
+
+	return unlessGone(callReboot()).then(function() {
+		ui.awaitReconnect();
+	});
+}
+
+// The network goes down before the drives are unmounted, so silence alone is not enough.
+function waitUntilOff(missed) {
+	window.setTimeout(function() {
+		ping().then(function() {
+			waitUntilOff(0);
+		}, function() {
+			if (missed < 2)
+				return waitUntilOff(missed + 1);
+
+			ui.showModal(_('Shut down'), [
+				E('p', {}, _('The board no longer answers. Wait 15 more seconds before you unplug the power.')),
+				E('p', {}, _('To start it again, unplug the power and plug it back in.'))
+			]);
+		});
+	}, 3000);
+}
+
+function shutDown() {
+	ui.showModal(_('Shutting down…'), [
+		E('p', { 'class': 'spinning' }, _('Do not unplug the power yet.'))
+	]);
+
+	return unlessGone(fs.exec('/sbin/poweroff').then(function(res) {
+		if (res.code)
+			throw new Error(res.stderr || _('Exit code %d').format(res.code));
+	})).then(function() {
+		poll.stop();
+		waitUntilOff(0);
+	});
+}
+
+function confirmPower(title, message, action) {
+	return uci.changes().then(function(changes) {
+		ui.showModal(title, [
+			E('p', {}, message),
+			Object.keys(changes || {}).length
+				? E('p', { 'class': 'alert-message warning' }, _('There are unsaved changes. They will be lost.')) : '',
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Cancel')),
+				' ',
+				E('button', {
+					'class': 'btn cbi-button-negative important',
+					'click': ui.createHandlerFn(null, function() {
+						return action().catch(function(e) {
+							ui.hideModal();
+							ui.addNotification(null, E('p', {}, [ title + ': ' + e.message ]), 'error');
+						});
+					})
+				}, title)
+			])
+		]);
+	});
+}
+
+function powerSection() {
+	var readonly = !L.hasViewPermission() || null;
+
+	return E('div', { 'class': 'cbi-section' }, [
+		E('h3', {}, _('Power')),
+		E('div', { 'class': 'cbi-section-descr' }, _('Services are stopped and drives unmounted first.')),
+		E('button', {
+			'class': 'btn cbi-button-action',
+			'disabled': readonly,
+			'click': ui.createHandlerFn(null, confirmPower, _('Restart'),
+				_('Restart the board? The network is gone for a minute or two.'), restart)
+		}, _('Restart')),
+		' ',
+		E('button', {
+			'class': 'btn cbi-button-negative',
+			'disabled': readonly,
+			'click': ui.createHandlerFn(null, confirmPower, _('Shut down'),
+				_('Shut down the board? It cannot be started remotely: someone has to unplug the power and plug it back in.'), shutDown)
+		}, _('Shut down'))
+	]);
 }
 
 return view.extend({
@@ -156,7 +260,7 @@ return view.extend({
 		o.placeholder = '24';
 
 		return m.render().then(function(node) {
-			return E('div', {}, [ radxa.notices(st), node ]);
+			return E('div', {}, [ radxa.notices(st), node, powerSection() ]);
 		});
 	}
 });

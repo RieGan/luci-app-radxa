@@ -16,7 +16,8 @@ Everything is under **Status → Radxa**:
   usage and activity.
 - **History**: temperatures, CPU, memory, fan level and traffic, one point per minute.
 - **Controls**: fan curve or fixed level, CPU governor and maximum frequency, LEDs,
-  alert limits.
+  alert limits, and buttons to restart or shut down the board. After a shutdown the
+  board only starts again when its power is unplugged and plugged back in.
 
 ## Tested hardware
 
